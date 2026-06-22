@@ -11,6 +11,9 @@
         "recycling",
         "nuoyan"
     ],
+    "author": {
+        "name": "NuoYan"
+    },
     "category": "UI",
     "dependencies": {}
 }
