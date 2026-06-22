@@ -1,0 +1,16 @@
+{
+    "name": "NuoYan.Scroll",
+    "rootNamespace": "",
+    "references": [
+        "GUID:339eec1d230fbd64e9495da4f1824e49"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
