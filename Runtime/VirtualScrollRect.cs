@@ -362,7 +362,7 @@ public abstract class VirtualScrollRectBase : ScrollRect
     private void SetupHorizontalLayout()
     {
         float totalWidth = CellSize.x * itemCount + Spacing.x * Mathf.Max(0, itemCount - 1) + Padding.left + Padding.right;
-        content.sizeDelta = new Vector2(totalWidth, ((RectTransform)transform).rect.height);
+        content.sizeDelta = new Vector2(totalWidth, 0);
         content.anchorMin = Vector2.zero;
         content.anchorMax = Vector2.up;
         content.pivot = Vector2.up;
@@ -402,7 +402,7 @@ public abstract class VirtualScrollRectBase : ScrollRect
         int columns = Mathf.CeilToInt((float)itemCount / rows);
         content.sizeDelta = new Vector2(
             columns * CellSize.x + Mathf.Max(0, columns - 1) * Spacing.x + Padding.left + Padding.right,
-            (transform as RectTransform).rect.height);
+            0);
         content.anchorMin = Vector2.zero;
         content.anchorMax = Vector2.up;
         content.pivot = Vector2.up;
