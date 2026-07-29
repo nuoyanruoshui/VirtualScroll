@@ -175,12 +175,13 @@ public abstract class VirtualScrollRectBase : ScrollRect
         // 退出时恢复滚动条
         RestoreScrollbar();
     }
-
+#if UNITY_EDITOR
     protected override void OnValidate()
     {
         base.OnValidate();
         UpdateOuroborosScrollbar();
     }
+#endif
 
     public void SetPool(IScrollPool pool)
     {
