@@ -6,12 +6,15 @@
 
 ### 核心特性
 
-- 🚀 **虚拟化渲染** — 仅实例化可见项，万级数据无压力，`RefreshItems()` 逐帧增量更新
+- 🚀 **虚拟化渲染** — 仅实例化视口内可见的 Cell，万级数据无压力
+- 🔁 **滚动增量渲染** — 滚动时只重渲染新进入视口的 Cell，其余仅更新位置，刷新成本与"实际滚入数量"成正比
 - 📐 **四种布局** — `Vertical` / `Horizontal` / `GridVertical` / `GridHorizontal`，Inspector 一键切换
 - 🐍 **衔尾蛇模式** — `Ouroboros` 无限循环滚动，头尾衔接到位，滚动条自动隐藏
 - 🎯 **索引跳转** — `ScrollToIndex` / `ScrollToTop` / `ScrollToBottom`，精确定位
 - 🔌 **自定义对象池** — `IScrollPool` 接口注入，支持 `GameObjectPool` 等任意池实现
 - 🖼️ **两种刷新模式** — `EveryMovement`（滚动即刷新） / `AfterRowOrColumn`（行/列切换后刷新）
+- ⏱️ **每帧合并刷新** — 同帧多次滚动事件合并，每帧最多刷新一次且不丢最终位置
+- 📏 **视口自适应** — 运行时视口尺寸变化自动重算列数与池容量
 - 📊 **运行时调试** — Inspector 实时显示 ContentSize、ItemCount、VisibleItemCount、监听器列表
 - 🎠 **轮播图** — `VirtualMap` 中心对称显示 + 双向无缝循环 + 平滑动画 + `MoveToIndex` 最短路径
 
@@ -135,14 +138,16 @@ scrollRect.ItemCount = dataList.Count;
 │  │  └───┘ └───┘ └───┘ └───┘                    │   │
 │  └──────────────────────────────────────────────┘   │
 │                                                      │
-│  OnScrollChanged → RefreshItems()                    │
+│  OnScrollChanged → 合并（同帧只记录最新位置）         │
+│  LateUpdate → ProcessScroll → RefreshItems(true)      │
+│    │  （增量渲染：仅重渲染数据索引变化的 Cell）       │
 │    │                                                 │
 │    ├─ CalculateStartIndex (当前视口顶部/左端索引)     │
 │    ├─ UpdateItemPositions (物理项重排 + 定位)        │
 │    │    ├─ 物理项不足 → AdjustItemCount (增/删)      │
 │    │    ├─ 复用离屏项 → SetAsFirstSibling/Last       │
 │    │    └─ 计算位置 → anchoredPosition               │
-│    └─ RaiseItemRendered (派发渲染回调)               │
+│    └─ RaiseItemRendered (仅对 index 变化项派发)      │
 │                                                      │
 │  Layout: SetupVertical / SetupHorizontal             │
 │          SetupGridVertical / SetupGridHorizontal     │
@@ -163,7 +168,9 @@ scrollRect.ItemCount = dataList.Count;
 | 模式 | 触发条件 | 适用场景 |
 |------|---------|---------|
 | `EveryMovement` | 滚动偏移 ≥ 0.005 | 实时跟随，滑动丝滑 |
-| `AfterRowOrColumn` | 行/列索引变化 | 减少 GC，低端设备优化 |
+| `AfterRowOrColumn` | 行/列索引变化 | 减少刷新次数，低端设备优化 |
+
+> 两种模式下滚动刷新均采用**增量渲染**：只对数据索引发生变化的 Cell 重新调用渲染回调（`RaiseItemRendered`），其余 Cell 仅更新位置——单次刷新的渲染调用数从「可见 Cell 总数」降为「实际滚入视口的 Cell 数」，滚动 CPU 与 GC 显著下降。
 
 ---
 
@@ -175,7 +182,7 @@ scrollRect.ItemCount = dataList.Count;
 
 | 属性 | 类型 | 说明 |
 |------|------|------|
-| `ItemCount` | `int` | 总数据量，设置后自动计算尺寸并刷新 |
+| `ItemCount` | `int` | 总数据量。**每次赋值都会强制全量刷新**（含同值赋值，覆盖"数量未变但数据已变"的场景），赋值后无需再手动刷新 |
 | `Template` | `GameObject` | Cell 模板预制体 |
 | `CellSize` | `Vector2` | Cell 尺寸（`UseTemplateSize` 为 true 时自动读取） |
 | `Spacing` | `Vector2` | Cell 间距 |
@@ -186,6 +193,12 @@ scrollRect.ItemCount = dataList.Count;
 | `UseTemplateSize` | `bool` | 自动从模板读取尺寸 |
 | `RenderType` | `RenderType` | 刷新策略 |
 
+**静态调试开关：**
+
+| 字段 | 说明 |
+|------|------|
+| `DebugShowIndex` | `static bool`（默认 false）。为 true 时在编辑器内把 Cell 物体名改为数据索引，便于调试；关闭可避免滚动时层级 dirty |
+
 **公共方法：**
 
 | 方法 | 说明 |
@@ -193,10 +206,13 @@ scrollRect.ItemCount = dataList.Count;
 | `ScrollToIndex(int)` | 滚动到指定索引 |
 | `ScrollToTop()` | 滚动到顶部 |
 | `ScrollToBottom()` | 滚动到底部 |
-| `RefreshItems()` | 手动刷新布局 |
-| `GetVisibleItems()` | 获取当前可见项列表 |
+| `RefreshItems()` | 全量重渲染所有可见项（数据变更后使用，等价于 `RefreshItems(false)`） |
+| `RefreshItems(bool deltaOnly)` | `deltaOnly=true` 只重渲染数据索引发生变化的项（滚动路径内部使用） |
+| `GetVisibleItems()` | 获取当前可见项列表（无分配相交检测） |
 | `ItemIsVisible(int)` | 判断指定索引是否可见 |
 | `SetPool(IScrollPool)` | 注入自定义对象池 |
+
+> ⚠️ **刷新约定**：`ItemCount` setter 已内置全量刷新，数据变更后**不要**在 setter 后手动调用 `RefreshItems()`（会双份全量渲染）。唯一例外：在 setter 与刷新之间重新绑定了渲染监听（`RemoveAllListeners` + `AddListener`），才需要手动刷新一次。
 
 ### VirtualScrollRect（非泛型实现）
 
@@ -337,7 +353,7 @@ scrollRect.SetPool(new MyPool());
 ## 常见问题
 
 **Q: 数据更新后列表未刷新？**
-A: 重新设置 `ItemCount` 或手动调用 `RefreshItems()`。`ItemCount` 的 setter 会自动触发 `CalcugulateSize()` + `RefreshItems()`。
+A: 直接重新设置 `ItemCount` 即可——setter 每次赋值都会自动 `CalcugulateSize()` + 全量 `RefreshItems()`（**含同值赋值**，不会因数量相同而跳过，覆盖"数量未变但数据已变"的场景）。正常数据刷新场景**不要**在 setter 后手动调用 `RefreshItems()`（会双份全量渲染）。唯一例外：在 setter 与刷新之间重新绑定了渲染监听（`RemoveAllListeners` + `AddListener`），才需要手动刷新一次。
 
 **Q: Ouroboros 模式下滚动条消失了？**
 A: 刻意设计。衔尾蛇无限循环时滚动条位置无实际意义，自动隐藏；关闭 `Ouroboros` 后恢复。
@@ -352,7 +368,21 @@ A: `MoveToIndex` 已内置最短路径判断：对比正向步数和反向步数
 A: 调用 `ItemIsVisible(index)`，内部通过 `GetVisibleItems()` 的 `Rect.Intersects` 判断。
 
 **Q: RenderType 该选哪个？**
-A: `EveryMovement` 适合注重流畅度的场景；`AfterRowOrColumn` 适合低端设备或数据量大时降低刷新频率。
+A: `EveryMovement` 适合注重流畅度的场景；`AfterRowOrColumn` 适合低端设备或数据量大时降低刷新频率。两者均采用增量渲染，滚动成本都很低。
+
+---
+
+## 更新记录
+
+### 2026-08-26（性能优化 + API 契约调整）
+
+- **滚动增量渲染**：滚动路径只重渲染新进入视口的 Cell（新增 `RefreshItems(bool deltaOnly)`），其余 Cell 仅更新位置——单次刷新的渲染调用数从「可见 Cell 总数」降为「实际滚入数量」
+- **`ItemCount` 契约变更**：删除同值 early-return，每次赋值强制全量刷新（修复"数量未变但数据已变 → 显示陈旧"）；setter 成为唯一刷新入口，赋值后无需再手动调 `RefreshItems()`
+- **滚动事件合并**：同帧多次滚动事件合并，`LateUpdate` 每帧统一处理一次，且不丢同帧内最后一次位置更新（替代原"跳过同帧后续事件"方案）
+- **视口自适应**：运行时视口尺寸变化自动重算列数与池容量（仅尺寸真正变化时触发，避免布局回调抖动）
+- **可见性检测无分配**：`GetVisibleItems` 改用复用 corner 数组的 `QuickIntersects`，消除每次检测的 `new Vector3[4]` 分配
+- **调试开关**：新增静态字段 `DebugShowIndex`（默认 false），编辑器内显示 Cell 数据索引
+- **`m_LastScrollPosition` 初值修正**：由 0 改为 -1，消除 `EveryMovement` 首次事件的无意义刷新
 
 ---
 

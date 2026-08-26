@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using NuoYan.Extension;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
@@ -52,7 +51,8 @@ public abstract class VirtualScrollRectBase : ScrollRect
         get => itemCount;
         set
         {
-            if (value == itemCount) return;
+            // 不做同值 early-return：数据可能已原地变化（如筛选后数量相同、价格/解锁状态刷新），
+            // 每次赋值都强制全量刷新，保证显示与数据一致（setter 是唯一刷新入口，调用方无需再调 RefreshItems）
             itemCount = value;
             CalcugulateSize();
             RefreshItems();
@@ -74,7 +74,7 @@ public abstract class VirtualScrollRectBase : ScrollRect
     private bool m_UseTemplateSize = true;
 
     [SerializeField, Tooltip("渲染刷新类型")]
-    private RenderType m_RenderType = RenderType.EveryMovement;
+    private RenderType m_RenderType = RenderType.AfterRowOrColumn;
 
     [SerializeField]
     private TextAnchor m_CellAlignment = TextAnchor.UpperLeft;
@@ -102,12 +102,24 @@ public abstract class VirtualScrollRectBase : ScrollRect
     private RectTransform m_LastTransformRect;
     private Vector2 m_LastTransformSize;
     private Vector3 m_LastTransformPosition;
-    private float m_LastScrollPosition = 0;
+    private float m_LastScrollPosition = -1f;
     private int m_LastStartIndex = 0;
     private int m_CachedColumns = -1;
     private int m_CachedRows = -1;
     private float m_CachedViewportWidth = -1f;
     private float m_CachedViewportHeight = -1f;
+    private bool m_SizeDirty = false;
+
+    // ---- 滚动事件合并：同帧多次事件只记录最新值，LateUpdate 每帧统一处理一次（不丢最终位置） ----
+    private Vector2 m_PendingScrollValue;
+    private bool m_ScrollDirty = false;
+
+    // ---- 视口尺寸处理缓存：仅尺寸真正变化时重算池 ----
+    private Vector2 m_LastViewportSize = new Vector2(-1f, -1f);
+
+    // P2 无分配相交检测：复用 corner 数组，避免每次 GetBounds 分配 new Vector3[4]
+    private readonly Vector3[] m_CornersA = new Vector3[4];
+    private readonly Vector3[] m_CornersB = new Vector3[4];
 
     // ================================================================
     // 获取可见项（带缓存）
@@ -131,7 +143,7 @@ public abstract class VirtualScrollRectBase : ScrollRect
             for (int i = 0; i < m_ItemList.Count; i++)
             {
                 var item = m_ItemList[i];
-                if (item.item.gameObject.activeSelf && item.item.Intersects(transform as RectTransform))
+                if (item.item.gameObject.activeSelf && QuickIntersects(item.item, transform as RectTransform))
                     m_CachedVisibleItems.Add(item);
             }
 
@@ -141,6 +153,18 @@ public abstract class VirtualScrollRectBase : ScrollRect
         }
 
         return m_CachedVisibleItems;
+    }
+
+    // ================================================================
+    // 无分配快速相交判断（替代 RectTransformExtension.Intersects，
+    // 复用 corner 数组避免每次 GetBounds 分配 new Vector3[4]；与 GetBounds 的 2D AABB 语义一致）
+    // ================================================================
+    private bool QuickIntersects(RectTransform a, RectTransform b)
+    {
+        a.GetWorldCorners(m_CornersA);
+        b.GetWorldCorners(m_CornersB);
+        return m_CornersA[0].x <= m_CornersB[2].x && m_CornersA[2].x >= m_CornersB[0].x
+            && m_CornersA[0].y <= m_CornersB[2].y && m_CornersA[2].y >= m_CornersB[0].y;
     }
 
     // ================================================================
@@ -172,8 +196,50 @@ public abstract class VirtualScrollRectBase : ScrollRect
     {
         base.OnDisable();
         onValueChanged.RemoveListener(OnScrollChanged);
-        // 退出时恢复滚动条
+        // 退出时恢复滚动条，并清除待处理标记（避免下次启用时处理过期事件）
         RestoreScrollbar();
+        m_ScrollDirty = false;
+        m_SizeDirty = false;
+    }
+
+    // ================================================================
+    // 视口尺寸变化自动重算池容量
+    // ================================================================
+    protected override void OnRectTransformDimensionsChange()
+    {
+        base.OnRectTransformDimensionsChange();
+        if (!Application.isPlaying || !EnableVirtual || m_ItemList.Count == 0) return;
+        // 只在下一帧统一处理，避免在布局回调里做重布局
+        m_SizeDirty = true;
+    }
+
+    protected override void LateUpdate()
+    {
+        base.LateUpdate();
+
+        // 1. 滚动刷新：每帧最多一次，应用最新位置（不丢同帧内最后一次事件）
+        if (m_ScrollDirty)
+        {
+            m_ScrollDirty = false;
+            ProcessScroll(m_PendingScrollValue);
+        }
+
+        // 2. 视口尺寸重算：仅尺寸真正变化时才重建池，避免布局回调抖动
+        if (!m_SizeDirty) return;
+        m_SizeDirty = false;
+
+        Vector2 currentViewportSize = (transform as RectTransform).rect.size;
+        if (currentViewportSize == m_LastViewportSize) return;
+        m_LastViewportSize = currentViewportSize;
+
+        // 列/行缓存失效
+        m_CachedColumns = -1;
+        m_CachedRows = -1;
+        m_CachedViewportWidth = -1f;
+        m_CachedViewportHeight = -1f;
+
+        CalcugulateSize();
+        RefreshItems(true);
     }
 #if UNITY_EDITOR
     protected override void OnValidate()
@@ -226,6 +292,14 @@ public abstract class VirtualScrollRectBase : ScrollRect
     {
         if (!EnableVirtual) return;
 
+        // 同帧内多次滚动事件合并：只记录最新位置，LateUpdate 里每帧统一处理一次。
+        // 相比"跳过同帧后续事件"的方案，这里不会丢失最后一次位置更新（见 ProcessScroll）
+        m_PendingScrollValue = v;
+        m_ScrollDirty = true;
+    }
+
+    private void ProcessScroll(Vector2 v)
+    {
         if (m_RenderType == RenderType.EveryMovement)
         {
             float scrollDelta = 0f;
@@ -236,7 +310,7 @@ public abstract class VirtualScrollRectBase : ScrollRect
 
             if (Mathf.Abs(scrollDelta) >= 0.005f)
             {
-                RefreshItems();
+                RefreshItems(true);
                 if (LayoutStyle == LayoutType.Vertical || LayoutStyle == LayoutType.GridVertical)
                     m_LastScrollPosition = Mathf.Abs(v.y);
                 else if (LayoutStyle == LayoutType.Horizontal || LayoutStyle == LayoutType.GridHorizontal)
@@ -248,7 +322,7 @@ public abstract class VirtualScrollRectBase : ScrollRect
             int newStartIndex = CalculateStartIndex(v);
             if (HasIndexChangedByRowOrColumn(newStartIndex))
             {
-                RefreshItems();
+                RefreshItems(true);
                 m_LastStartIndex = newStartIndex;
             }
         }
@@ -509,16 +583,26 @@ public abstract class VirtualScrollRectBase : ScrollRect
     // ================================================================
     public void RefreshItems()
     {
+        RefreshItems(false);
+    }
+
+    /// <summary>
+    /// 刷新列表
+    /// </summary>
+    /// <param name="deltaOnly">true=只重渲染数据索引发生变化的项（滚动路径用）；
+    /// false=全量重渲染（数据变更路径用，保持原语义）</param>
+    public void RefreshItems(bool deltaOnly)
+    {
         switch (LayoutStyle)
         {
-            case LayoutType.Vertical: RefreshVItem(); break;
-            case LayoutType.Horizontal: RefreshHItem(); break;
-            case LayoutType.GridVertical: RefreshGridVertical(); break;
-            case LayoutType.GridHorizontal: RefreshGridHorizontal(); break;
+            case LayoutType.Vertical: RefreshVItem(deltaOnly); break;
+            case LayoutType.Horizontal: RefreshHItem(deltaOnly); break;
+            case LayoutType.GridVertical: RefreshGridVertical(deltaOnly); break;
+            case LayoutType.GridHorizontal: RefreshGridHorizontal(deltaOnly); break;
         }
     }
 
-    private void RefreshVItem()
+    private void RefreshVItem(bool deltaOnly)
     {
         float contentY = m_Ouroboros ? content.anchoredPosition.y : Mathf.Max(0f, content.anchoredPosition.y);
         contentY -= Padding.top;
@@ -530,10 +614,10 @@ public abstract class VirtualScrollRectBase : ScrollRect
         {
             float yPos = Padding.top + pos * CellSize.y + pos * Spacing.y;
             return new Vector2(0, -yPos);
-        });
+        }, deltaOnly);
     }
 
-    private void RefreshHItem()
+    private void RefreshHItem(bool deltaOnly)
     {
         float contentX = m_Ouroboros ? -content.anchoredPosition.x : Mathf.Max(0f, -content.anchoredPosition.x);
         contentX -= Padding.left;
@@ -545,10 +629,10 @@ public abstract class VirtualScrollRectBase : ScrollRect
         {
             float xPos = Padding.left + pos * CellSize.x + pos * Spacing.x;
             return new Vector2(xPos, 0);
-        });
+        }, deltaOnly);
     }
 
-    private void RefreshGridVertical()
+    private void RefreshGridVertical(bool deltaOnly)
     {
         int columns = GetCachedColumns();
         float contentY = Mathf.Max(0f, content.anchoredPosition.y);
@@ -562,10 +646,10 @@ public abstract class VirtualScrollRectBase : ScrollRect
             float xPos = Padding.left + col * (CellSize.x + Spacing.x);
             float yPos = Padding.top + row * (CellSize.y + Spacing.y);
             return new Vector2(xPos, -yPos);
-        });
+        }, deltaOnly);
     }
 
-    private void RefreshGridHorizontal()
+    private void RefreshGridHorizontal(bool deltaOnly)
     {
         int rows = GetCachedRows();
         float contentX = Mathf.Max(0f, -content.anchoredPosition.x);
@@ -579,13 +663,13 @@ public abstract class VirtualScrollRectBase : ScrollRect
             float xPos = Padding.left + col * (CellSize.x + Spacing.x);
             float yPos = Padding.top + row * (CellSize.y + Spacing.y);
             return new Vector2(xPos, -yPos);
-        });
+        }, deltaOnly);
     }
 
     // ================================================================
     // 通用项位置更新（核心方法）
     // ================================================================
-    private void UpdateItemPositions(int startIndex, Func<int, int, Vector2> posCalc)
+    private void UpdateItemPositions(int startIndex, Func<int, int, Vector2> posCalc, bool deltaOnly)
     {
         if (m_ItemList.Count == 0) return;
         if (itemCount <= 0)
@@ -634,17 +718,15 @@ public abstract class VirtualScrollRectBase : ScrollRect
 
             if (!m_Ouroboros && dataIdx >= itemCount)
             {
-                rect.gameObject.SetActive(false);
+                if (rect.gameObject.activeSelf) rect.gameObject.SetActive(false);
                 continue;
             }
 
-            if (!rect.gameObject.activeSelf)
-                rect.gameObject.SetActive(true);
+            bool wasInactive = !rect.gameObject.activeSelf;
+            if (wasInactive) rect.gameObject.SetActive(true);
 
+            bool indexChanged = data.index != dataIdx;
             data.index = dataIdx;
-#if UNITY_EDITOR
-            rect.gameObject.name = $"{dataIdx}";
-#endif
             rect.anchoredPosition = posCalc(m_Ouroboros ? continuousIdx : dataIdx, i);
             rect.localScale = Vector3.one;
 
@@ -654,8 +736,9 @@ public abstract class VirtualScrollRectBase : ScrollRect
                 ? new Vector2Int(dataIdx / colsOrRows, dataIdx % colsOrRows)
                 : new Vector2Int(dataIdx % colsOrRows, dataIdx / colsOrRows);
 
-            // 由子类派发具体的事件类型
-            RaiseItemRendered(dataIdx, rect.gameObject, i);
+            // 由子类派发具体的事件类型（增量模式下只重渲染数据索引变化或新激活的项）
+            if (!deltaOnly || indexChanged || wasInactive)
+                RaiseItemRendered(dataIdx, rect.gameObject, i);
         }
     }
 
