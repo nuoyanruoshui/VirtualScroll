@@ -6,6 +6,7 @@ using UnityEditor;
 using UnityEngine;
 using UnityEngine.Events;
 using UnityEngine.UI;
+using System.Collections.Generic;
 
 [CustomEditor(typeof(VirtualScrollRect))]
 // [CustomEditor(typeof(VirtualScrollRect<>))]
