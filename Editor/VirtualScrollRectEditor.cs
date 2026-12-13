@@ -2,7 +2,6 @@
 using System;
 using System.Collections;
 using System.Reflection;
-using NuoYan.Utility;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Events;
@@ -12,6 +11,135 @@ using UnityEngine.UI;
 // [CustomEditor(typeof(VirtualScrollRect<>))]
 public class VirtualScrollRectEditor : UnityEditor.UI.ScrollRectEditor
 {
+        public static class Event
+        {
+            public struct EventCallInfo
+            {
+                public object Target;
+                public MethodInfo Method;
+            }
+            private static FieldInfo _m_CallsField;
+            private static FieldInfo _m_DelegatesField;
+            /// <summary>
+            /// 获得 UnityEvent 的所有订阅者
+            /// </summary>
+            /// <param name="unityEvent"></param>
+            /// <returns></returns>
+            public static List<EventCallInfo> GetAllEventCalls(UnityEventBase unityEvent)
+            {
+                List<EventCallInfo> eventCalls = new List<EventCallInfo>();
+                if (unityEvent == null) return eventCalls;
+
+                // ======================
+                // 1. 获取 Inspector 持久化订阅者
+                // ======================
+                int persistentCount = unityEvent.GetPersistentEventCount();
+                for (int i = 0; i < persistentCount; i++)
+                {
+                    UnityEngine.Object target = unityEvent.GetPersistentTarget(i);
+                    string methodName = unityEvent.GetPersistentMethodName(i);
+
+                    if (target != null && !string.IsNullOrEmpty(methodName))
+                    {
+                        MethodInfo method = target.GetType().GetMethod(methodName, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static);
+                        if (method != null)
+                        {
+                            eventCalls.Add(new EventCallInfo
+                            {
+                                Target = target,
+                                Method = method
+                            });
+                        }
+                    }
+                }
+
+                // ======================
+                // 2. 获取 运行时 AddListener 订阅者（反射）
+                // ======================
+                try
+                {
+                    // 初始化反射字段（缓存一次）
+                    if (_m_CallsField == null)
+                    {
+                        // 尝试多个可能的字段名，兼容不同 Unity 版本
+                        string[] possibleCallsFieldNames = { "m_Calls", "calls" };
+                        foreach (var fieldName in possibleCallsFieldNames)
+                        {
+                            _m_CallsField = typeof(UnityEventBase).GetField(fieldName, 
+                                BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (_m_CallsField != null)
+                                break;
+                        }
+                    }
+
+                    object callsInstance = null;
+                    if (_m_CallsField != null)
+                    {
+                        callsInstance = _m_CallsField.GetValue(unityEvent);
+                    }
+
+                    if (callsInstance == null) return eventCalls;
+
+                    if (_m_DelegatesField == null)
+                    {
+                        // 尝试多个可能的字段名，兼容不同 Unity 版本
+                        string[] possibleDelegatesFieldNames = { "m_RuntimeCalls", "m_Delegates", "delegates" };
+                        foreach (var fieldName in possibleDelegatesFieldNames)
+                        {
+                            _m_DelegatesField = callsInstance.GetType().GetField(fieldName, 
+                                BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (_m_DelegatesField != null)
+                                break;
+                        }
+                    }
+
+                    // 获取运行时委托数组
+                    if (_m_DelegatesField != null)
+                    {
+                        var fieldValue = _m_DelegatesField.GetValue(callsInstance);
+                        Delegate[] runtimeDelegates = null;
+                        
+                        // 尝试多种可能的字段类型
+                        if (fieldValue is Delegate[] delegatesArray)
+                        {
+                            runtimeDelegates = delegatesArray;
+                        }
+                        else if (fieldValue is List<Delegate> delegatesList)
+                        {
+                            runtimeDelegates = delegatesList.ToArray();
+                        }
+                        else if (fieldValue is IList iList)
+                        {
+                            runtimeDelegates = new Delegate[iList.Count];
+                            for (int i = 0; i < iList.Count; i++)
+                            {
+                                runtimeDelegates[i] = iList[i] as Delegate;
+                            }
+                        }
+
+                        if (runtimeDelegates != null)
+                        {
+                            foreach (Delegate del in runtimeDelegates)
+                            {
+                                if (del == null) continue;
+
+                                eventCalls.Add(new EventCallInfo
+                                {
+                                    Target = del.Target, // 订阅者对象
+                                    Method = del.Method // 方法
+                                });
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.Log($"Failed to get UnityEvent subscribers: {ex}");
+                }
+
+                return eventCalls;
+            }
+        }
     private SerializedProperty m_Template;
     private SerializedProperty m_ItemSize;
     private SerializedProperty m_Spacing;
@@ -185,7 +313,7 @@ public class VirtualScrollRectEditor : UnityEditor.UI.ScrollRectEditor
             var val = onItemRenderedField.GetValue(target) as UnityEventBase;
             if (val != null)
             {
-                var calls = Utility.Event.GetAllEventCalls(val);
+                var calls = Event.GetAllEventCalls(val);
                 for (int i = 0; i < calls.Count; i++)
                 {
                     totalCount++;
