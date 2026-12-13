@@ -298,7 +298,7 @@ public class VirtualScrollRectEditor : UnityEditor.UI.ScrollRectEditor
             var val = field.GetValue(target) as UnityEventBase;
             if (val != null)
             {
-                var calls = Utility.Event.GetAllEventCalls(val);
+                var calls = Event.GetAllEventCalls(val);
                 for (int i = 0; i < calls.Count; i++)
                 {
                     totalCount++;
